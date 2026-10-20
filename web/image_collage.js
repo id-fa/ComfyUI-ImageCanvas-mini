@@ -37,6 +37,15 @@ const GRIDS = [
   { cols: 4, rows: 1, label: "1×4" },
 ];
 const ASPECTS = ["1:1", "4:3", "3:2", "16:9", "21:9", "3:4", "2:3", "9:16"];
+// Output size presets shown by the "Preset" button, grouped by column.
+const SIZE_PRESETS = [
+  { name: "Square", sizes: [[512, 512], [768, 768], [1024, 1024], [1536, 1536], [2048, 2048]] },
+  { name: "SD 1.5", sizes: [[512, 768], [768, 512], [576, 1024], [1024, 576]] },
+  { name: "SDXL", sizes: [[1152, 896], [896, 1152], [1216, 832], [832, 1216], [1344, 768], [768, 1344], [1536, 640], [640, 1536]] },
+  { name: "Qwen / Flux", sizes: [[1328, 1328], [1664, 928], [928, 1664], [1472, 1104], [1104, 1472], [1584, 1056], [1056, 1584]] },
+  { name: "Video / Screen", sizes: [[1280, 720], [720, 1280], [1920, 1080], [1080, 1920], [832, 480], [480, 832], [3840, 2160]] },
+];
+const RATIO_LABELS = ["1:1", "5:4", "4:3", "3:2", "16:9", "21:9", "4:5", "3:4", "2:3", "9:16", "7:4", "4:7"];
 
 const STYLE_ID = "icm-collage-style";
 const STYLE = `
@@ -71,6 +80,14 @@ const STYLE = `
 .icm-canvas { display: block; touch-action: none; cursor: default; outline: none; }
 .icm-status { flex: 0 0 auto; padding: 2px 4px; font-size: 10px; color: #9ca3af; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; background: #1a1a24; border: 1px solid #2a2a3a; border-top: none; border-radius: 0 0 4px 4px; }
 .icm-status.error { color: #fca5a5; }
+.icm-popup { position: fixed; z-index: 10000; display: flex; flex-wrap: wrap; gap: 6px; max-width: calc(100vw - 8px); max-height: calc(100vh - 8px); overflow: auto; box-sizing: border-box; padding: 4px; background: #1a1a24; border: 1px solid #4a4a5a; border-radius: 4px; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5); font-family: sans-serif; }
+.icm-popup-col { display: flex; flex-direction: column; gap: 1px; min-width: 120px; }
+.icm-popup-head { padding: 2px 6px 3px; margin-bottom: 2px; font-size: 10px; color: #c4b5fd; border-bottom: 1px solid #3a3a4a; white-space: nowrap; }
+.icm-popup-item { display: flex; justify-content: space-between; gap: 10px; padding: 2px 6px; font-size: 11px; line-height: 1.4; color: #e5e7eb; background: none; border: none; border-radius: 3px; cursor: pointer; text-align: left; white-space: nowrap; }
+.icm-popup-item:hover { background: #3a3a4a; }
+.icm-popup-item.active { background: #7c3aed; color: #fff; }
+.icm-popup-item .ratio { font-size: 10px; color: #9ca3af; }
+.icm-popup-item.active .ratio { color: #e9d5ff; }
 `;
 const HINT = "Drop / paste (Ctrl+V) images · Drag: move · Corners: resize · Top handle: rotate (Shift: 15°) · Del: remove · Ctrl+drag: frame (1×1)";
 const HINT_MASK = "Mask: drag to paint the inpaint area · Ctrl+Z: undo · turn Mask off to edit images";
@@ -117,6 +134,17 @@ function clipboardImageFiles(e) {
     files.push(new File([f], `clipboard.${ext}`, { type: f.type }));
   }
   return files;
+}
+
+// Nearest common aspect label for a size ("16:9", "≈16:9" when off by up to 3%), or "".
+function ratioLabel(w, h) {
+  const r = w / h;
+  let best = null, bestErr = 0.03;
+  for (const label of RATIO_LABELS) {
+    const err = Math.abs(r / parseAspect(label) - 1);
+    if (err < bestErr) { best = label; bestErr = err; }
+  }
+  return best ? (bestErr > 0.005 ? "≈" + best : best) : "";
 }
 
 function clampSize(value, fallback) {
@@ -287,6 +315,10 @@ function createEditor(node, stateWidget) {
   widthInput.addEventListener("change", () => onSizeInput(true));
   heightInput.addEventListener("change", () => onSizeInput(false));
 
+  const presetBtn = button("Preset ▾", togglePresetMenu);
+  presetBtn.title = "Pick an output size from a list (releases the aspect lock)";
+  let presetMenu = null;  // the open list, kept under document.body so the node cannot clip it
+
   const aspectSelect = el("select", "icm-input");
   aspectSelect.title = "Canvas aspect ratio";
   [["free", "Free"], ...ASPECTS.map(a => [a, a]), ["custom", "Custom"]].forEach(([value, label]) => {
@@ -372,7 +404,7 @@ function createEditor(node, stateWidget) {
   toolbar.append(
     group(el("span", "icm-label", "Grid:"), ...gridButtons),
     el("div", "icm-sep"),
-    group(el("span", "icm-label", "Size:"), widthInput, el("span", "icm-label", "×"), heightInput),
+    group(el("span", "icm-label", "Size:"), widthInput, el("span", "icm-label", "×"), heightInput, presetBtn),
     group(el("span", "icm-label", "Aspect:"), aspectSelect, aspectInput),
     el("div", "icm-sep"),
     group(el("span", "icm-label", "BG:"), ...bgButtons, colorPicker, colorInput),
@@ -649,6 +681,69 @@ function createEditor(node, stateWidget) {
       else nw = clampSize(nh * ratio, W);
     }
     setCanvasSize(nw, nh);
+  }
+
+  function togglePresetMenu() {
+    if (presetMenu) return closePresetMenu();
+    const menu = el("div", "icm-popup");
+    for (const g of SIZE_PRESETS) {
+      const col = el("div", "icm-popup-col");
+      col.appendChild(el("div", "icm-popup-head", g.name));
+      for (const [w, h] of g.sizes) {
+        const item = el("button", "icm-popup-item" + (w === W && h === H ? " active" : ""));
+        item.type = "button";
+        item.append(el("span", "size", `${w}×${h}`), el("span", "ratio", ratioLabel(w, h)));
+        item.addEventListener("click", () => {
+          closePresetMenu();
+          applyPreset(w, h);
+        });
+        col.appendChild(item);
+      }
+      menu.appendChild(col);
+    }
+    // Keep ComfyUI's shortcuts and graph zoom away from the list.
+    for (const type of ["pointerdown", "pointerup", "wheel", "keydown", "contextmenu"]) {
+      menu.addEventListener(type, e => e.stopPropagation());
+    }
+    document.body.appendChild(menu);
+    presetMenu = menu;
+    // Below the button, or above it when there is no room; never off-screen.
+    const r = presetBtn.getBoundingClientRect();
+    const left = Math.max(4, Math.min(r.left, window.innerWidth - menu.offsetWidth - 4));
+    let top = r.bottom + 2;
+    if (top + menu.offsetHeight > window.innerHeight - 4) top = Math.max(4, r.top - menu.offsetHeight - 2);
+    menu.style.left = left + "px";
+    menu.style.top = top + "px";
+    presetBtn.classList.add("active");
+    document.addEventListener("pointerdown", onPresetOutside, true);
+    document.addEventListener("wheel", onPresetOutside, true);
+    document.addEventListener("keydown", onPresetKey, true);
+  }
+
+  function closePresetMenu() {
+    if (!presetMenu) return;
+    presetMenu.remove();
+    presetMenu = null;
+    presetBtn.classList.remove("active");
+    document.removeEventListener("pointerdown", onPresetOutside, true);
+    document.removeEventListener("wheel", onPresetOutside, true);
+    document.removeEventListener("keydown", onPresetKey, true);
+  }
+
+  // Any click or scroll outside the list (including graph panning / zooming) dismisses it.
+  function onPresetOutside(e) {
+    if (presetMenu && !presetMenu.contains(e.target) && e.target !== presetBtn) closePresetMenu();
+  }
+
+  function onPresetKey(e) {
+    if (e.key !== "Escape") return;
+    e.stopPropagation();
+    closePresetMenu();
+  }
+
+  function applyPreset(w, h) {
+    aspect = "free";
+    setCanvasSize(w, h);
   }
 
   function applyAspect(value) {
