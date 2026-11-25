@@ -166,7 +166,9 @@ export function openPaintEditor({ img = null, width = 1024, height = 1024, bg = 
       return b;
     });
     function setTool(id) {
-      if (pasteMode) return;
+      // Switching tools while a paste is pending drops it in place (same as Save),
+      // so the buttons never look dead.
+      if (pasteMode) confirmPaste();
       currentTool = id;
       TOOLS.forEach((t, i) => toolButtons[i].classList.toggle("active", t.id === id));
       drawCanvas.style.cursor = TOOLS.find(t => t.id === id).cursor;
@@ -262,6 +264,11 @@ export function openPaintEditor({ img = null, width = 1024, height = 1024, bg = 
       actionGroup, pasteBar, status,
     );
     root.append(toolbar, area, menu, loupe);
+    // A clicked button keeps keyboard focus, so a later Space/Enter would press
+    // it again (Clear, Save...). Hand focus back to the editor after each click.
+    toolbar.addEventListener("click", e => {
+      if (e.target.closest("button")) root.focus({ preventScroll: true });
+    });
 
     // --- coordinates ---
     function coords(e) {
