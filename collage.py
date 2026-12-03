@@ -6,7 +6,7 @@ output matches what the user arranged on the node.
 State layout (JSON written by the frontend):
     {
       "width": 1024, "height": 1024, "cols": 2, "rows": 2,
-      "bg": "#000000", "border": true,
+      "bg": "#000000", "bgBlur": true, "border": true,
       "items": [{"image": "imagecanvas_mini/a.png", "cell": 0, "x": 0, "y": 0, "w": 512, "h": 512, "rot": 0}, ...],
       "mask": [{"s": 64, "e": 0, "p": [x0, y0, x1, y1, ...]}, ...],
       "overlay": "imagecanvas_mini/collage_overlay.png"
@@ -15,6 +15,8 @@ Item coordinates are output pixels. Items are drawn in list order (last on top),
 each clipped to its grid cell. x/y/w/h is the unrotated box; "rot" (degrees,
 clockwise) turns it around its center. A 1x1 grid is the free layout: any
 number of items on the whole canvas, no border lines.
+"bgBlur" (optional) fills the padding of every cell that has images with their
+edges stretched outward and blurred, instead of the plain "bg" color.
 "mask" is the inpaint mask as brush strokes replayed in order: "s" is the brush
 diameter, "e" marks an eraser stroke, "p" the flattened points.
 "overlay" (optional) is a transparent drawing layer painted over the whole
@@ -24,8 +26,10 @@ output; it is stretched to the output size and composited last.
 import json
 import math
 
-from PIL import Image, ImageColor, ImageDraw, ImageOps
+from PIL import Image, ImageColor, ImageDraw, ImageFilter, ImageOps
 
+BLUR_RATIO = 1 / 24  # "bgBlur" background: blur sigma relative to the cell's shorter side (as in the frontend)
+BLUR_WORK_SIGMA = 8  # that background is built at a reduced scale where the sigma is this many pixels
 DEFAULT_SIZE = 1024
 MIN_SIZE = 16
 MAX_SIZE = 8192
@@ -69,6 +73,7 @@ def parse_state(raw):
         "cols": cols,
         "rows": rows,
         "bg": bg if isinstance(bg, str) else "#000000",
+        "bg_blur": state.get("bgBlur") is True,
         "border": bool(state.get("border", True)),
         "items": items,
         "mask": [st for st in (_parse_stroke(st) for st in mask) if st],
@@ -193,6 +198,81 @@ def _draw_borders(canvas, cols, rows, bg_rgb):
         draw.rectangle([0, y0, width - 1, y0 + bw - 1], fill=color)
 
 
+def _cell_bounds(state, cell):
+    width, height = state["width"], state["height"]
+    cols, rows = state["cols"], state["rows"]
+    c, r = cell % cols, cell // cols
+    return (c * width / cols, r * height / rows, (c + 1) * width / cols, (r + 1) * height / rows)
+
+
+def _item_extent(item):
+    """Bounding box of the (rotated) item, or None if it would not be drawn."""
+    try:
+        fx0, fy0, fw, fh = float(item["x"]), float(item["y"]), float(item["w"]), float(item["h"])
+        rot = math.radians(float(item.get("rot") or 0))
+    except (KeyError, TypeError, ValueError):
+        return None
+    if fw <= 0 or fh <= 0:
+        return None
+    cos, sin = abs(math.cos(rot)), abs(math.sin(rot))
+    ex, ey = (fw * cos + fh * sin) / 2, (fw * sin + fh * cos) / 2
+    cx, cy = fx0 + fw / 2, fy0 + fh / 2
+    return cx - ex, cy - ey, cx + ex, cy + ey
+
+
+def _blur_fill(canvas, flat, extents, bounds):
+    """"Blur edge" background of one cell, pasted into `canvas`.
+
+    `flat` is the output with a plain background (color + images). The cell's
+    images, with their outermost pixels stretched out to the cell edges, are
+    blurred. Built at a reduced scale (the blur hides it) with a pad around the
+    cell so the blur has no edge effects. Mirrors drawBlurFill in the frontend.
+    """
+    cx0, cy0, cx1, cy1 = bounds
+    cw, ch = cx1 - cx0, cy1 - cy0
+    x0 = max(min(e[0] for e in extents), cx0)
+    y0 = max(min(e[1] for e in extents), cy0)
+    x1 = min(max(e[2] for e in extents), cx1)
+    y1 = min(max(e[3] for e in extents), cy1)
+
+    sigma = min(cw, ch) * BLUR_RATIO
+    k = min(1.0, BLUR_WORK_SIGMA / sigma)  # output px -> work px
+    pad = sigma * 3
+    sw, sh = math.ceil((cw + pad * 2) * k), math.ceil((ch + pad * 2) * k)
+    # The box in work pixels, two pixels in from the edge so every pixel of it is fully covered.
+    jx0, jy0 = math.ceil((x0 - cx0 + pad) * k) + 1, math.ceil((y0 - cy0 + pad) * k) + 1
+    jx1, jy1 = math.floor((x1 - cx0 + pad) * k) - 1, math.floor((y1 - cy0 + pad) * k) - 1
+    jw, jh = jx1 - jx0, jy1 - jy0
+    if jw < 1 or jh < 1:
+        return
+
+    def to_output(u, v):  # work px -> output px
+        return cx0 - pad + u / k, cy0 - pad + v / k
+
+    box = (*to_output(jx0, jy0), *to_output(jx1, jy1))
+    box = (max(0.0, box[0]), max(0.0, box[1]), min(float(flat.width), box[2]), min(float(flat.height), box[3]))
+    if box[2] <= box[0] or box[3] <= box[1]:
+        return
+    core = flat.resize((jw, jh), Image.Resampling.BILINEAR, box=box)
+
+    # The box, plus its border rows / columns / corner pixels stretched to the edges.
+    ext = Image.new("RGB", (sw, sh))
+    xs = ((0, 1, 0, jx0), (0, jw, jx0, jw), (jw - 1, 1, jx1, sw - jx1))  # (src, src size, dst, dst size)
+    ys = ((0, 1, 0, jy0), (0, jh, jy0, jh), (jh - 1, 1, jy1, sh - jy1))
+    for sx, s_w, dx, d_w in xs:
+        for sy, s_h, dy, d_h in ys:
+            if d_w > 0 and d_h > 0:
+                piece = core.crop((sx, sy, sx + s_w, sy + s_h))
+                ext.paste(piece.resize((d_w, d_h), Image.Resampling.NEAREST), (dx, dy))
+    ext = ext.filter(ImageFilter.GaussianBlur(sigma * k))
+
+    # Back to full size, onto the cell's pixels.
+    dx0, dy0, dx1, dy1 = round(cx0), round(cy0), round(cx1), round(cy1)
+    box = ((dx0 - cx0 + pad) * k, (dy0 - cy0 + pad) * k, (dx1 - cx0 + pad) * k, (dy1 - cy0 + pad) * k)
+    box = (max(0.0, box[0]), max(0.0, box[1]), min(float(sw), box[2]), min(float(sh), box[3]))
+    canvas.paste(ext.resize((dx1 - dx0, dy1 - dy0), Image.Resampling.BICUBIC, box=box), (dx0, dy0))
+
+
 def render_collage(state, open_image):
     """Composite the collage. `open_image(name)` returns a PIL image for an item."""
     width, height = state["width"], state["height"]
@@ -208,9 +288,20 @@ def render_collage(state, open_image):
         name = item["image"]
         if name not in loaded:
             loaded[name] = ImageOps.exif_transpose(open_image(name)).convert("RGBA")
-        c, r = item["cell"] % cols, item["cell"] // cols
-        bounds = (c * width / cols, r * height / rows, (c + 1) * width / cols, (r + 1) * height / rows)
-        _draw_item(canvas, loaded[name], item, bounds)
+
+    def draw_items():
+        for item in state["items"]:
+            _draw_item(canvas, loaded[item["image"]], item, _cell_bounds(state, item["cell"]))
+
+    draw_items()
+    if state["bg_blur"]:
+        # Replace the plain background by the blurred one, then draw the images again on top.
+        flat = canvas.copy()
+        for cell in range(cols * rows):
+            extents = [e for e in (_item_extent(it) for it in state["items"] if it["cell"] == cell) if e]
+            if extents:
+                _blur_fill(canvas, flat, extents, _cell_bounds(state, cell))
+        draw_items()
 
     if state["border"] and cols * rows > 1:
         _draw_borders(canvas, cols, rows, bg_rgb)

@@ -25,6 +25,8 @@ const MIN_HEIGHT = 360;
 const FREE_ADD_FRACTION = 0.6;
 const MARGIN_RATIO = 0.2;  // work area around the output frame, relative to its longer side
 const GHOST_ALPHA = 0.3;   // opacity of image parts outside the output (not saved)
+const BLUR_RATIO = 1 / 24;  // "Blur edge" background: blur sigma relative to the cell's shorter side (must match collage.py)
+const BLUR_WORK_SIGMA = 8;  // that background is built at a reduced scale where the sigma is this many pixels
 const MASK_COLOR = "#ff3030";
 const BRUSH_MIN = 2, BRUSH_MAX = 512, BRUSH_DEFAULT = 64;  // output pixels
 const MASK_UNDO_MAX = 100;
@@ -220,6 +222,7 @@ function createEditor(node, stateWidget) {
   let aspect = "free";                      // "free" or a ratio string like "16:9"
   let cols = 2, rows = 2;
   let bgColor = "#000000";
+  let bgBlur = false;     // fill the padding with the stretched, blurred image edges
   let border = true;
   // item: { image, img, cell, ix, iy, iw, ih, rot, aspect, missing }  (img is null while loading / missing)
   // ix/iy/iw/ih is the unrotated box; `rot` (degrees, clockwise) turns it around its center.
@@ -253,6 +256,8 @@ function createEditor(node, stateWidget) {
   // input folder, stretched to W×H and composited last (before the mask).
   let overlay = null;     // { image, img }
   const maskCanvas = document.createElement("canvas");
+  const blurSrc = document.createElement("canvas");   // scratch canvases of drawBlurFill
+  const blurExt = document.createElement("canvas");
 
   const isFree = () => cols * rows === 1;
   // The editing view is the output frame plus a margin on every side, so that
@@ -346,6 +351,12 @@ function createEditor(node, stateWidget) {
     colorInput.classList.toggle("invalid", !color);
     if (color) setBg(color);
   });
+  const blurBtn = button("Blur edge", () => {
+    bgBlur = !bgBlur;
+    syncToolbar();
+    commit();
+  });
+  blurBtn.title = "Fill the padding around the images by stretching their edges outward and blurring them (the color shows only in cells without an image)";
 
   const keepRatio = checkbox("Lock image ratio", true);
   const borderCheck = checkbox("Border", true);
@@ -407,7 +418,7 @@ function createEditor(node, stateWidget) {
     group(el("span", "icm-label", "Size:"), widthInput, el("span", "icm-label", "×"), heightInput, presetBtn),
     group(el("span", "icm-label", "Aspect:"), aspectSelect, aspectInput),
     el("div", "icm-sep"),
-    group(el("span", "icm-label", "BG:"), ...bgButtons, colorPicker, colorInput),
+    group(el("span", "icm-label", "BG:"), ...bgButtons, colorPicker, colorInput, blurBtn),
     el("div", "icm-sep"),
     keepRatio.wrap, borderCheck.wrap,
     el("div", "icm-sep"),
@@ -455,6 +466,7 @@ function createEditor(node, stateWidget) {
     colorPicker.value = bgColor;
     colorInput.value = bgColor;
     colorInput.classList.remove("invalid");
+    blurBtn.classList.toggle("active", bgBlur);
     borderCheck.input.checked = border;
     borderCheck.input.disabled = isFree();
     borderCheck.wrap.classList.toggle("disabled", isFree());
@@ -487,7 +499,8 @@ function createEditor(node, stateWidget) {
         return saved;
       }),
     };
-    if (strokes.length) state.mask = strokes.map(st => ({ s: st.s, e: st.e, p: st.p }));
+    if (bgBlur) state.bgBlur = true;
+    if (strokes.length) state.mask =strokes.map(st => ({ s: st.s, e: st.e, p: st.p }));
     if (overlay) state.overlay = overlay.image;
     stateWidget.value = JSON.stringify(state);
     node.setDirtyCanvas?.(true, true);
@@ -518,7 +531,8 @@ function createEditor(node, stateWidget) {
     H = clampSize(state.height, DEFAULT_SIZE);
     aspect = (typeof state.aspect === "string" && parseAspect(state.aspect)) ? state.aspect : "free";
     bgColor = parseColor(state.bg) || "#000000";
-    border = state.border !== false;
+    bgBlur = state.bgBlur === true;
+    border =state.border !== false;
     keepRatio.input.checked = state.keepRatio !== false;
     active = null;
     activeCell = -1;
@@ -848,11 +862,82 @@ function createEditor(node, stateWidget) {
     ctx.restore();
   }
 
+  // "Blur edge" background of one cell: the cell's images with their outermost
+  // pixels stretched out to the cell edges, blurred. Built at a reduced scale
+  // (the blur hides it) with a pad around the cell so the blur has no edge
+  // falloff. Must match _blur_fill in collage.py, step by step.
+  function drawBlurFill(ctx, idx) {
+    const cellItems = items.filter(it => it.cell === idx && it.img);
+    if (!cellItems.length) return;
+    const b = cellBounds(idx);
+
+    // Bounding box of the (rotated) images, clipped to the cell.
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const it of cellItems) {
+      const c = centerOf(it);
+      const cos = Math.abs(Math.cos(rad(it))), sin = Math.abs(Math.sin(rad(it)));
+      const ex = (it.iw * cos + it.ih * sin) / 2, ey = (it.iw * sin + it.ih * cos) / 2;
+      x0 = Math.min(x0, c.x - ex); x1 = Math.max(x1, c.x + ex);
+      y0 = Math.min(y0, c.y - ey); y1 = Math.max(y1, c.y + ey);
+    }
+    x0 = Math.max(x0, b.cx); y0 = Math.max(y0, b.cy);
+    x1 = Math.min(x1, b.cx + b.cw); y1 = Math.min(y1, b.cy + b.ch);
+
+    const sigma = Math.min(b.cw, b.ch) * BLUR_RATIO;
+    const k = Math.min(1, BLUR_WORK_SIGMA / sigma);   // output px -> work px
+    const pad = sigma * 3;
+    const sw = Math.ceil((b.cw + pad * 2) * k), sh = Math.ceil((b.ch + pad * 2) * k);
+    // The box in work pixels, two pixels in from the edge so every pixel of it is fully covered.
+    const jx0 = Math.ceil((x0 - b.cx + pad) * k) + 1, jy0 = Math.ceil((y0 - b.cy + pad) * k) + 1;
+    const jx1 = Math.floor((x1 - b.cx + pad) * k) - 1, jy1 = Math.floor((y1 - b.cy + pad) * k) - 1;
+    const jw = jx1 - jx0, jh = jy1 - jy0;
+    if (jw < 1 || jh < 1) return;
+
+    // The cell as output (color + images), scaled down.
+    blurSrc.width = blurExt.width = sw;
+    blurSrc.height = blurExt.height = sh;
+    const sctx = blurSrc.getContext("2d");
+    sctx.imageSmoothingQuality = "high";
+    sctx.fillStyle = bgColor;
+    sctx.fillRect(0, 0, sw, sh);
+    sctx.save();
+    sctx.setTransform(k, 0, 0, k, (pad - b.cx) * k, (pad - b.cy) * k);
+    sctx.beginPath();
+    sctx.rect(b.cx, b.cy, b.cw, b.ch);
+    sctx.clip();
+    for (const it of cellItems) drawImageOf(sctx, it);
+    sctx.restore();
+
+    // The box, plus its border rows / columns / corner pixels stretched to the edges.
+    const ectx = blurExt.getContext("2d");
+    ectx.imageSmoothingEnabled = false;
+    const xs = [[jx0, 1, 0, jx0], [jx0, jw, jx0, jw], [jx1 - 1, 1, jx1, sw - jx1]];   // [src, src size, dst, dst size]
+    const ys = [[jy0, 1, 0, jy0], [jy0, jh, jy0, jh], [jy1 - 1, 1, jy1, sh - jy1]];
+    for (const [sx, sW, dx, dW] of xs) {
+      for (const [sy, sH, dy, dH] of ys) {
+        if (dW > 0 && dH > 0) ectx.drawImage(blurSrc, sx, sy, sW, sH, dx, dy, dW, dH);
+      }
+    }
+
+    // Blur (reusing the first canvas), then lay it over the cell at full size.
+    sctx.filter =`blur(${sigma * k}px)`;
+    sctx.drawImage(blurExt, 0, 0);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(b.cx, b.cy, b.cw, b.ch);
+    ctx.clip();
+    ctx.drawImage(blurSrc, b.cx - pad, b.cy - pad, sw / k, sh / k);
+    ctx.restore();
+  }
+
   // The output image (without the overlay layer) in output coordinates. Must
   // match render_collage in collage.py.
   function drawOutput(ctx) {
     ctx.fillStyle = bgColor;
     ctx.fillRect(0, 0, W, H);
+    if (bgBlur) {
+      for (let i = 0; i < cols * rows; i++) drawBlurFill(ctx, i);
+    }
 
     for (const it of items) {
       if (!it.img) continue;

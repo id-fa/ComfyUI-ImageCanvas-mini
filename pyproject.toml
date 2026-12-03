@@ -1,7 +1,7 @@
 [project]
 name = "imagecanvas-mini"
 description = "Small image editing canvas tools for ComfyUI. Image Collage: drop, paste or load images onto the node, arrange them in a grid or freely (move, resize, rotate), draw on them, paint an inpaint mask, and output the composited IMAGE and MASK."
-version = "0.1.5"
+version = "0.1.6"
 license = {text = "MIT license"}
 dependencies = []
 
