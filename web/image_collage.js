@@ -10,6 +10,7 @@ import { openPaintEditor } from "./paint_editor.js";
 
 const NODE_ID = "ImageCanvasMini_ImageCollage";
 const STATE_WIDGET = "canvas_state";
+const NAMES_WIDGET = "images";             // hidden, JS-only: loaded file names
 const UPLOAD_SUBFOLDER = "imagecanvas_mini";
 
 const DEFAULT_SIZE = 1024;
@@ -503,7 +504,53 @@ function createEditor(node, stateWidget) {
     if (strokes.length) state.mask =strokes.map(st => ({ s: st.s, e: st.e, p: st.p }));
     if (overlay) state.overlay = overlay.image;
     stateWidget.value = JSON.stringify(state);
+    syncNameWidgets();
     node.setDirtyCanvas?.(true, true);
+  }
+
+  // --- file names, exposed as widgets ---
+  // Other nodes read widget values by name (SaveImage's `%Node.widget%`,
+  // PromptPalette-F's Node Value Template), so the loaded file names are
+  // mirrored into hidden widgets: `images` (all, comma separated) and
+  // `image_1`, `image_2`, ... (grid: one per cell, "" when empty; free
+  // placement: one per image, back to front). They are derived from the
+  // state, so they are neither saved with the workflow nor sent to the server.
+  const nameWidgets = [];   // [images, image_1, image_2, ...]
+
+  function addNameWidget(name) {
+    const size = [node.size[0], node.size[1]];
+    const w = node.addWidget("text", name, "", () => {}, { serialize: false });
+    w.serialize = false;
+    w.hidden = true;
+    w.computeSize = () => [0, -4];
+    // addWidget may refit the node; the hidden widget must not change its size.
+    if (node.size[0] !== size[0] || node.size[1] !== size[1]) node.setSize(size);
+    return w;
+  }
+
+  function syncNameWidgets() {
+    if (typeof node.addWidget !== "function") return;
+    const fileName = path => String(path).split("/").pop();
+    let names;
+    if (isFree()) {
+      names = items.filter(it => it.image).map(it => fileName(it.image));
+    } else {
+      names = new Array(cols * rows).fill("");
+      for (const it of items) if (it.image) names[it.cell] = fileName(it.image);
+    }
+    const values = [names.filter(Boolean).join(", "), ...names];
+    while (nameWidgets.length < values.length) {
+      nameWidgets.push(addNameWidget(nameWidgets.length ? `image_${nameWidgets.length}` : NAMES_WIDGET));
+    }
+    while (nameWidgets.length > values.length) {
+      const w = nameWidgets.pop();
+      if (typeof node.removeWidget === "function") node.removeWidget(w);
+      else {
+        const i = node.widgets.indexOf(w);
+        if (i >= 0) node.widgets.splice(i, 1);
+      }
+    }
+    values.forEach((v, i) => { nameWidgets[i].value = v; });
   }
 
   function commit() {
@@ -577,6 +624,7 @@ function createEditor(node, stateWidget) {
     resizeCanvas();
     syncToolbar();
     if (v1) saveState();
+    syncNameWidgets();
     render();
   }
 
